@@ -8176,8 +8176,15 @@ type MessageMutationInfo struct {
 	RemoteUID       uint32
 	// FolderRole is the folder's role as it acts: a shared mailbox's
 	// folder has its role in that mailbox, so its Trash is Trash.
-	FolderRole      string
+	FolderRole string
+	// RemoteMessageID is the provider id of the message's copy in the
+	// folder or, while the provider has not named that copy, of another copy
+	// with the same content. A change to the folder's copy alone goes by
+	// CopyID instead, or it would reach the other copy.
 	RemoteMessageID string
+	// CopyID is the provider id of the copy in the folder, or "" while the
+	// provider has not named it, as with the Sent copy of mail just sent.
+	CopyID string
 	// FolderCopyIDs are further provider copies of the message in the same
 	// folder, which a change made there reaches too.
 	FolderCopyIDs []string
@@ -8190,6 +8197,21 @@ type MessageMutationInfo struct {
 	IsRead            bool
 	IsStarred         bool
 	FlagColor         keywords.FlagColor
+}
+
+// ForFolderCopy returns info for a change to the copy in its folder alone,
+// such as a delete or a move. While the provider has not named that copy,
+// RemoteMessageID is empty and the id it had, another copy's, is among
+// OtherCopyIDs, so the change waits or looks the copy up and never reaches
+// the other one. A Gmail message in several folders is one message with one
+// id, so there the id is kept.
+func (info MessageMutationInfo) ForFolderCopy() MessageMutationInfo {
+	if info.CopyID != "" || info.RemoteMessageID == "" || info.AccountProvider == MessageMutationProviderGmail {
+		return info
+	}
+	info.OtherCopyIDs = append([]string{info.RemoteMessageID}, info.OtherCopyIDs...)
+	info.RemoteMessageID = ""
+	return info
 }
 
 type ThreadMessageMutationInfo struct {
@@ -8283,7 +8305,7 @@ func (db *DB) getMessageMutationInfo(ctx context.Context, messageID int64, folde
 	var isRead, isStarred int
 
 	query := `SELECT m.account_id, a.provider, mfs.folder_id, f.remote_id, mfs.remote_uid, ` + effectiveFolderRoleSQL("f") + `,
-	                 ` + stateOrAnyProviderCopyIDSQL("mfs", "m") + `, m.internet_message_id, m.thread_id, m.provider_thread_id,
+	                 ` + stateOrAnyProviderCopyIDSQL("mfs", "m") + `, ` + providerCopyIDSQL("mfs") + `, m.internet_message_id, m.thread_id, m.provider_thread_id,
 	                 mfs.is_read, mfs.is_starred, ` + flagColorSQL("mfs", "a.provider") + `
 			  FROM messages m
 			  JOIN accounts a ON m.account_id = a.id
@@ -8310,7 +8332,7 @@ func (db *DB) getMessageMutationInfo(ctx context.Context, messageID int64, folde
 	err := db.Read().QueryRowContext(ctx,
 		query, args...,
 	).Scan(&info.AccountID, &info.AccountProvider, &info.FolderID, &info.FolderRemoteID, &remoteUID, &role,
-		&remoteMessageID, &internetMessageID, &threadID, &providerThreadID, &isRead, &isStarred, &info.FlagColor)
+		&remoteMessageID, &info.CopyID, &internetMessageID, &threadID, &providerThreadID, &isRead, &isStarred, &info.FlagColor)
 
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -8411,7 +8433,7 @@ func (db *DB) getThreadMutationInfos(ctx context.Context, accountID, threadID, f
 	}
 
 	query := `SELECT m.id, m.account_id, a.provider, mfs.folder_id, f.remote_id, mfs.remote_uid, ` + effectiveFolderRoleSQL("f") + `,
-	                 ` + stateOrAnyProviderCopyIDSQL("mfs", "m") + `, m.internet_message_id, m.provider_thread_id,
+	                 ` + stateOrAnyProviderCopyIDSQL("mfs", "m") + `, ` + providerCopyIDSQL("mfs") + `, m.internet_message_id, m.provider_thread_id,
 	                 mfs.is_read, mfs.is_starred, ` + flagColorSQL("mfs", "a.provider") + `
 			 FROM messages m
 			 JOIN accounts a ON m.account_id = a.id
@@ -8441,7 +8463,7 @@ func (db *DB) getThreadMutationInfos(ctx context.Context, accountID, threadID, f
 		var remoteUID sql.NullInt64
 		var remoteMessageID, internetMessageID, providerThreadID sql.NullString
 		var isRead, isStarred int
-		if err := rows.Scan(&info.MessageID, &info.AccountID, &info.AccountProvider, &info.FolderID, &info.FolderRemoteID, &remoteUID, &info.FolderRole, &remoteMessageID, &internetMessageID, &providerThreadID, &isRead, &isStarred, &info.FlagColor); err != nil {
+		if err := rows.Scan(&info.MessageID, &info.AccountID, &info.AccountProvider, &info.FolderID, &info.FolderRemoteID, &remoteUID, &info.FolderRole, &remoteMessageID, &info.CopyID, &internetMessageID, &providerThreadID, &isRead, &isStarred, &info.FlagColor); err != nil {
 			return nil, err
 		}
 		if remoteUID.Valid {
@@ -8479,6 +8501,15 @@ func (db *DB) SetMessageProviderMessageID(ctx context.Context, messageID int64, 
 			SELECT COUNT(DISTINCT copies.remote_message_id) FROM message_folder_state copies
 			WHERE copies.message_id = message_folder_state.message_id AND COALESCE(copies.remote_message_id, '') != ''
 		) = 1)`, providerMessageID, messageID)
+	return err
+}
+
+// SetFolderCopyProviderID records the provider id found for the copy of a
+// message in one folder. Its copies in other folders keep theirs, and so does
+// this one when it already has an id.
+func (db *DB) SetFolderCopyProviderID(ctx context.Context, messageID int64, folderID, providerMessageID string) error {
+	_, err := db.Write().ExecContext(ctx, `UPDATE message_folder_state SET remote_message_id = ? WHERE message_id = ? AND folder_id = ? AND COALESCE(remote_message_id, '') = ''`,
+		strings.TrimSpace(providerMessageID), messageID, folderID)
 	return err
 }
 
