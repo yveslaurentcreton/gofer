@@ -69,7 +69,7 @@ type mcpDeleteFolderIn struct {
 
 type mcpEmptyFolderIn struct {
 	FolderID string `json:"folder_id" jsonschema:"a Trash or Spam folder"`
-	Confirm  bool   `json:"confirm,omitempty" jsonschema:"must be true: its mail is deleted for good"`
+	Confirm  bool   `json:"confirm,omitempty" jsonschema:"must be true, once the user agreed"`
 }
 
 type mcpAppearanceIn struct {
@@ -371,7 +371,7 @@ func (h *Handler) addMCPManageTools(server *mcp.Server) {
 		})
 
 	mcp.AddTool(server, &mcp.Tool{Name: "empty_folder", Title: "Empty Trash or Spam", Annotations: destructive,
-		Description: "Delete for good every message in a Trash or Spam folder. It also calls off sends still waiting on them, counted in the result as delete_messages does. Needs confirm: true."},
+		Description: "Delete every message in a Trash folder for good, or move every message in a Spam folder to Trash. It also calls off sends still waiting on them, counted in the result as delete_messages does. Needs confirm: true."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in mcpEmptyFolderIn) (*mcp.CallToolResult, mcpChangeOut, error) {
 			ctx, userID, err := h.mcpBegin(ctx, req, MCPScopeMailOrganize)
 			if err != nil {
@@ -384,7 +384,7 @@ func (h *Handler) addMCPManageTools(server *mcp.Server) {
 				return nil, mcpChangeOut{}, err
 			}
 			if !in.Confirm {
-				return nil, mcpChangeOut{}, errors.New("emptying deletes its mail for good: ask the user, then call again with confirm: true")
+				return nil, mcpChangeOut{}, errors.New("emptying Trash deletes its mail for good, and emptying Spam moves its mail to Trash: ask the user, then call again with confirm: true")
 			}
 			out, err := h.mcpSimple(ctx, mcpRequest{Path: "/api/folders/{id}/empty", PathValues: map[string]string{"id": in.FolderID}})
 			return nil, result(out), err
