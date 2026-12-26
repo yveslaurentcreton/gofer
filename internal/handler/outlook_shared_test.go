@@ -118,8 +118,8 @@ func testOutlookSharedActions(t *testing.T, retainOriginal bool) {
 				return
 			}
 			w.WriteHeader(http.StatusAccepted)
-		case "GET " + root + "/messages", "GET " + root + "/mailFolders/sentitems/messages":
-			fmt.Fprint(w, `{"value":[{"id":"sent"}]}`)
+		case "GET " + root + "/messages":
+			fmt.Fprint(w, `{"value":[{"id":"sent","parentFolderId":"sent"}]}`)
 		default:
 			t.Errorf("unexpected request %s", key)
 			http.Error(w, "wrong mailbox", 400)
@@ -800,6 +800,116 @@ func TestBuildSyncSettingsLeavesOutSharedOutlookFolders(t *testing.T) {
 	for _, f := range h.buildSyncSettings(ctx, accounts).Accounts[0].Folders {
 		if f.ID == folder {
 			t.Errorf("shared Outlook Inbox in the sync folder zones: %+v", f)
+		}
+	}
+}
+
+// Mail sent from a shared mailbox to itself and to the account's own address
+// is on Outlook three times, and Gofer shows the Sent copy before Outlook
+// names it. Deleting, moving or marking that copy as spam, alone or with its
+// conversation, reaches only the message in the shared mailbox's Sent Items.
+func TestOutlookSharedChangesToAnUnnamedSentCopyLeaveTheOthers(t *testing.T) {
+	const account, box, root = "victim-account", "sales@example.com", "/users/sales@example.com"
+	const internetID = "<offer@example.com>"
+	for _, tc := range []struct {
+		action, body, folder string // folder is where the Sent copy ends up
+		handle               func(*Handler) http.HandlerFunc
+	}{
+		{"delete", `"folder_id":"sales-sent","for_good":true`, "", func(h *Handler) http.HandlerFunc { return h.handleDeleteMessages }},
+		{"move", `"folder_id":"sales-archive","source_folder_id":"sales-sent"`, "shared-archive", func(h *Handler) http.HandlerFunc { return h.handleMoveMessages }},
+		{"spam", `"folder_id":"sales-sent"`, "junkemail", func(h *Handler) http.HandlerFunc { return h.handleMarkMessagesSpam }},
+	} {
+		for _, thread := range []bool{false, true} {
+			for _, toItself := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/conversation=%t/to itself=%t", tc.action, thread, toItself), func(t *testing.T) {
+					ctx := t.Context()
+					panel, db := newAccountOwnershipTestHandler(t)
+					if _, err := db.Write().Exec(`UPDATE accounts SET provider='outlook',provider_account_id='subject',auth_method='oauth2' WHERE id='victim-account'`); err != nil {
+						t.Fatal(err)
+					}
+					credentials := mailauth.New(&mailauth.Config{MicrosoftClient: &oauth2.Config{}}, db, testMailboxCredentialKey)
+					h := New(db, panel.accountStore, mailservice.NewSyncOrchestrator(db, panel.accountStore, panel.blobStore, credentials), panel.blobStore, nil, "", credentials)
+					expires := time.Now().Add(time.Hour)
+					scopes := mailauth.MicrosoftGrantScopes(testGraphMailScopes+" https://graph.microsoft.com/MailboxSettings.ReadWrite Mail.ReadWrite.Shared Mail.Send.Shared", true)
+					if err := credentials.UpsertOAuthAccount(ctx, account, providers.OAuthMicrosoft, "subject", "fixture", "", "Bearer", &expires, scopes); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.AddOutlookMailbox(ctx, account, "subject", box); err != nil {
+						t.Fatal(err)
+					}
+					folders := []storage.UpsertFolderInput{{ID: "personal", AccountID: account, RemoteID: "Inbox", ProviderRemoteID: "own-inbox", Name: "Inbox", Role: "inbox", Selectable: true}}
+					for _, role := range []string{"inbox", "sent", "archive", "junk"} {
+						folders = append(folders, storage.UpsertFolderInput{ID: "sales-" + role, AccountID: account, RemoteID: box + "/" + role, ProviderRemoteID: providers.GraphID(box, "shared-"+role), Name: role, Role: "custom", SharedMailbox: box, SharedRole: role, Selectable: true})
+					}
+					if err := db.UpsertFolders(ctx, folders); err != nil {
+						t.Fatal(err)
+					}
+					// Outlook as it is: each message is in one folder of one mailbox.
+					mailboxes := map[string]map[string]string{"/me": {"own": "own-inbox"}, root: {"sent": "shared-sent"}}
+					copies := []storage.ProviderSyncMessage{
+						{AccountID: account, FolderID: "personal", ProviderMessageID: "own", InternetMessageID: internetID, Subject: "Offer", FromEmail: box},
+						{AccountID: account, FolderID: "sales-sent", ProviderMessageID: providers.GraphID(box, "sent"), InternetMessageID: internetID, Subject: "Offer", FromEmail: box},
+					}
+					if toItself {
+						mailboxes[root]["received"] = "shared-inbox"
+						copies = append(copies, storage.ProviderSyncMessage{AccountID: account, FolderID: "sales-inbox", ProviderMessageID: providers.GraphID(box, "received"), InternetMessageID: internetID, Subject: "Offer", FromEmail: box})
+					}
+					ids, err := db.UpsertProviderSyncMessages(ctx, copies)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Write().Exec(`UPDATE message_folder_state SET remote_message_id=NULL WHERE folder_id='sales-sent'`); err != nil {
+						t.Fatal(err)
+					}
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						mailbox, rest, _ := strings.Cut(r.URL.Path, "/messages")
+						held := mailboxes[mailbox]
+						id, action, _ := strings.Cut(strings.TrimPrefix(rest, "/"), "/")
+						switch {
+						case held == nil:
+							t.Errorf("unexpected request %s %s", r.Method, r.URL)
+						case r.Method == http.MethodGet && id == "":
+							found := []map[string]string{}
+							for id, folder := range held {
+								found = append(found, map[string]string{"id": id, "internetMessageId": internetID, "parentFolderId": folder})
+							}
+							_ = json.NewEncoder(w).Encode(map[string]any{"value": found})
+						case r.Method == http.MethodPost && action == "move":
+							var payload map[string]string
+							_ = json.NewDecoder(r.Body).Decode(&payload)
+							held[id] = payload["destinationId"]
+							_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+						case r.Method == http.MethodDelete:
+							delete(held, id)
+							w.WriteHeader(http.StatusNoContent)
+						default:
+							t.Errorf("unexpected request %s %s", r.Method, r.URL)
+						}
+					}))
+					defer server.Close()
+					prior := outlookGraphBaseURL
+					outlookGraphBaseURL = server.URL
+					defer func() { outlookGraphBaseURL = prior }()
+
+					body := fmt.Sprintf(`{%s,"targets":[{"id":"%d","thread":%t}]}`, tc.body, ids[providers.GraphID(box, "sent")], thread)
+					rec := httptest.NewRecorder()
+					tc.handle(h)(rec, ownerRequest(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))))
+					if rec.Code != http.StatusOK {
+						t.Fatalf("%s: %d %s", tc.action, rec.Code, rec.Body.String())
+					}
+					h.runDueMessageMutations(ctx)
+
+					if mailboxes[root]["sent"] != tc.folder {
+						t.Errorf("the Sent copy is in %q on Outlook, want %q", mailboxes[root]["sent"], tc.folder)
+					}
+					if mailboxes["/me"]["own"] != "own-inbox" {
+						t.Errorf("the account's own copy is in %q on Outlook, want it left in its Inbox", mailboxes["/me"]["own"])
+					}
+					if toItself && mailboxes[root]["received"] != "shared-inbox" {
+						t.Errorf("the received copy is in %q on Outlook, want it left in the shared Inbox", mailboxes[root]["received"])
+					}
+				})
+			}
 		}
 	}
 }

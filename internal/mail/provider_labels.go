@@ -1440,6 +1440,12 @@ func (o *SyncOrchestrator) queuedOutlookMessageID(ctx context.Context, token str
 	if providerMessageID != "" {
 		return providerMessageID, nil
 	}
+	if info.GraphMailbox != "" {
+		// The lookup below searches the account's own mailbox, where the same
+		// message is another copy. The change waits for the mailbox's sync to
+		// name this one.
+		return "", ErrOutlookCopyUnclear
+	}
 	var resolved string
 	err := o.outlookRequest(ctx, token, func(access string) error {
 		var err error

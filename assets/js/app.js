@@ -1,8 +1,11 @@
 // Gofer's pages run no inline code, so htmx needn't evaluate any either.
 if (window.htmx) window.htmx.config.allowEval = false
 // Back and Forward are navigation.js's: htmx's copy of the page in
-// localStorage, written on every pushed address, would never be read.
+// sessionStorage, written on every pushed address, would never be read.
 if (window.htmx) window.htmx.config.historyCacheSize = 0
+// Gofer 0.21 and earlier left such copies, with mail in them, in localStorage,
+// where htmx no longer looks.
+try { window.localStorage.removeItem("htmx-history-cache") } catch (_) {}
 
 function setupPageRequestOwnership() {
   if (window._goferPageRequestOwnershipReady) return
@@ -3153,7 +3156,13 @@ document.addEventListener("DOMContentLoaded", function () {
         }
         e.preventDefault()
         var id = row.dataset.emailId
+        // Read before the right-click changes the selection: Deselect is only
+        // for a message the user ticked, and Select adds to the ticked ones.
+        var picking = mailSelectionModeActive()
+        var ticked = picking && mailThreadSelectionState(id) === "all"
+        var dropped = null
         if (!selectedMailIds.has(id)) {
+          if (picking) dropped = { ids: Array.from(selectedMailIds), threads: Array.from(selectedMailThreads) }
           selectedMailIds.clear()
           selectedMailThreads.clear()
           setMailSelected(id, true)
@@ -3161,6 +3170,9 @@ document.addEventListener("DOMContentLoaded", function () {
           syncMailSelectionControls()
         }
         fillMailContextMenu(root, row)
+        root._mailContextTarget.dropped = dropped
+        showMailContextItem(root, "select", !ticked)
+        showMailContextItem(root, "deselect", ticked)
         closeMailContextMenu()
         placePointPopover(root, e.clientX, e.clientY)
         window.templ.popover.open("mail-context-menu")
@@ -3266,6 +3278,10 @@ document.addEventListener("DOMContentLoaded", function () {
     }
 
     function runMailContextAction(action, target) {
+      if (action === "select" || action === "deselect") {
+        if (target) pickListMessage(target, action === "select")
+        return
+      }
       if (action === "reply" || action === "reply-all" || action === "forward") {
         if (!target || typeof handleReply !== "function") return
         // handleReply reads the message from a reply bar's data; the server
@@ -3306,6 +3322,20 @@ document.addEventListener("DOMContentLoaded", function () {
       // The rest are the toolbar's actions, which follow its read and star state.
       var button = document.querySelector('.mail-list-toolbar button[data-mail-selection-action="' + action + '"]')
       performMailSelectionAction(button ? mailSelectionActionName(button) : action, target ? mailRowById(target.id) : null)
+    }
+
+    // Ticks or unticks a message from its context menu and keeps the rest of
+    // the ticked ones, those the right-click dropped included.
+    function pickListMessage(target, picked) {
+      if (target.dropped) {
+        target.dropped.ids.forEach(function (id) { selectedMailIds.add(id) })
+        target.dropped.threads.forEach(function (entry) { selectedMailThreads.set(entry[0], entry[1]) })
+      }
+      dropMailThreadSubs(target.id)
+      setMailSelected(target.id, picked)
+      lastSelectedMailId = target.id
+      if (selectedMailIds.size > 0) setMailSelectionMode(true)
+      syncMailSelectionControls()
     }
 
     // A card's action buttons (mailCardActionButtons) act on the selection
@@ -4252,6 +4282,11 @@ document.addEventListener("DOMContentLoaded", function () {
         // On a selected contact of several, the menu acts on all of them; any
         // other contact becomes the selection first, as in the mail list.
         target.multiple = selectedContactIds.has(target.id) && selectedContactIds.size > 1
+        // As in the mail list: Deselect is only for a ticked contact, and
+        // Select adds to the ticked ones the right-click drops.
+        var picking = mailSelectionModeActive()
+        var ticked = picking && selectedContactIds.has(target.id)
+        if (picking && !ticked) target.dropped = Array.from(selectedContactInfo.values())
         if (!target.multiple) {
           selectedContactIds.clear()
           selectedContactInfo.clear()
@@ -4268,6 +4303,8 @@ document.addEventListener("DOMContentLoaded", function () {
         root.querySelectorAll("[data-contacts-context-action]").forEach(function (item) {
           item.hidden = target.multiple && !!single[item.getAttribute("data-contacts-context-action")]
         })
+        root.querySelector('[data-contacts-context-action="select"]').hidden = ticked
+        root.querySelector('[data-contacts-context-action="deselect"]').hidden = !ticked
 
         close()
         placePointPopover(root, e.clientX, e.clientY)
@@ -4458,7 +4495,13 @@ document.addEventListener("DOMContentLoaded", function () {
     }
 
     function runContactsContextAction(action, target) {
-      if (target.multiple && action === "compose") {
+      if (action === "select" || action === "deselect") {
+        if (target.dropped) target.dropped.forEach(function (info) { setContactSelected(info, true) })
+        setContactSelected(target, action === "select")
+        lastSelectedContactId = target.id
+        if (selectedContactIds.size > 0) setMailSelectionMode(true)
+        syncContactSelection()
+      } else if (target.multiple && action === "compose") {
         composeToSelectedContacts()
       } else if (target.multiple && action === "export") {
         exportSelectedContacts(Array.from(selectedContactIds))
@@ -29271,6 +29314,7 @@ window.addEventListener("message", function (e) {
     var banners = document.querySelectorAll('[data-remote-content-banner="' + emailId + '"]')
     for (var b = 0; b < banners.length; b++) banners[b].classList.remove("hidden")
   }
+  if (e.data.type === "remoteContentShown") showBlockRemoteSender(emailId, true)
   if (e.data.type === "emailBodyError") {
     if (attempt) {
       stopEmailBodyWatchdog(attempt)
@@ -29657,15 +29701,16 @@ function loadRemoteContent(emailId) {
   var url = new URL(src, window.location.origin)
   url.searchParams.set("remote", "true")
   setEmailBodyFrameSrc(iframe, url.toString())
-  removeRemoteContentBanners(emailId)
+  hideRemoteContentBanners(emailId)
   iframe.dataset.remoteLoaded = "true"
 }
 
-// removeRemoteContentBanners removes both versions of a message's blocked
-// images notice: the wide bar and the small screens' icon.
-function removeRemoteContentBanners(emailId) {
+// hideRemoteContentBanners hides both versions of a message's blocked images
+// notice: the wide bar and the small screens' icon. They stay in the page, as
+// blocking the sender shows them again.
+function hideRemoteContentBanners(emailId) {
   var banners = document.querySelectorAll('[data-remote-content-banner="' + emailId + '"]')
-  for (var i = 0; i < banners.length; i++) banners[i].remove()
+  for (var i = 0; i < banners.length; i++) banners[i].classList.add("hidden")
 }
 
 function allowRemoteContent(emailId, mode) {
@@ -29678,7 +29723,7 @@ function allowRemoteContent(emailId, mode) {
   })
     .then(function (r) { return r.json() })
     .then(function () {
-      removeRemoteContentBanners(emailId)
+      hideRemoteContentBanners(emailId)
       if (iframe) iframe.dataset.remoteLoaded = "true"
       if (iframe && emailBodyFrameSrc(iframe)) {
         var url = new URL(emailBodyFrameSrc(iframe), window.location.origin)
@@ -29687,6 +29732,41 @@ function allowRemoteContent(emailId, mode) {
       }
     })
     .catch(function () {})
+}
+
+// showBlockRemoteSender shows or hides the message menu's item that blocks
+// the sender's remote images. The menu may not be built yet (lazyContent).
+function showBlockRemoteSender(emailId, shown) {
+  var selector = '[data-block-remote-sender="' + emailId + '"]'
+  var roots = [document]
+  var templates = document.querySelectorAll('[data-mail-message-scope="' + emailId + '"] template[data-lazy-content]')
+  for (var t = 0; t < templates.length; t++) roots.push(templates[t].content)
+  for (var r = 0; r < roots.length; r++) {
+    var items = roots[r].querySelectorAll(selector)
+    for (var i = 0; i < items.length; i++) items[i].hidden = !shown
+  }
+}
+
+// blockRemoteSender makes the sender's mail ask before it shows remote
+// content, and loads the message again without it.
+function blockRemoteSender(emailId) {
+  fetch("/api/remote-content/" + emailId + "/block-sender", { method: "POST" })
+    .then(function (r) {
+      if (!r.ok) throw new Error("block remote sender: " + r.status)
+      showBlockRemoteSender(emailId, false)
+      var iframe = document.querySelector('[data-email-body-frame][data-email-id="' + emailId + '"]')
+      if (!iframe) return
+      delete iframe.dataset.remoteLoaded
+      var src = emailBodyFrameSrc(iframe)
+      if (!src) return
+      var url = new URL(src, window.location.origin)
+      url.searchParams.delete("remote")
+      setEmailBodyFrameSrc(iframe, url.toString(), true)
+    })
+    .catch(function (err) {
+      console.warn(err)
+      showGoferToast({ id: "remote-sender-error", title: goferT("js.mail.remote.block_failed"), description: goferT("js.common.try_again"), variant: "error", icon: "error", position: "bottom-right", duration: 6000, dismissible: true })
+    })
 }
 
 function getEmailBodyBaseTheme() {
@@ -29884,6 +29964,14 @@ function refetchBody(emailId) {
     if (el) {
       e.preventDefault()
       allowRemoteContent(el.dataset.allowRemote, el.dataset.allowMode)
+    }
+  })
+
+  document.addEventListener("click", function (e) {
+    var el = e.target.closest("[data-block-remote-sender]")
+    if (el) {
+      e.preventDefault()
+      blockRemoteSender(el.dataset.blockRemoteSender)
     }
   })
 

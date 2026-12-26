@@ -228,20 +228,6 @@ func (db *DB) hideOutlookMailbox(ctx context.Context, account, box string, reche
 	return tx.Commit()
 }
 
-// BindOutlookSentCopy records only the Sent copy. A second delivery of the
-// same message in this mailbox's Inbox has its own Graph ID.
-func (db *DB) BindOutlookSentCopy(ctx context.Context, id int64, folder, remote string) error {
-	tx, err := db.Write().BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := bindProviderCopyIDTx(ctx, tx, id, folder, remote); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 // OutlookDeliveryMailbox binds the envelope to the MIME From before either
 // delivery worker chooses a transport. Only the empty mailbox can use SMTP.
 func (db *DB) OutlookDeliveryMailbox(ctx context.Context, account, envelope string, mime []byte) (string, error) {

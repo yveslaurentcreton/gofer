@@ -819,6 +819,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/messages/{id}/refetch", h.handleRefetchBody)
 	mux.HandleFunc("POST /api/messages/{id}/translate", h.handleTranslateMessage)
 	mux.HandleFunc("POST /api/remote-content/{id}/allow", h.handleAllowRemoteContent)
+	mux.HandleFunc("POST /api/remote-content/{id}/block-sender", h.handleBlockRemoteSender)
 	mux.HandleFunc("GET /api/remote-assets/{messageID}/{filename}", h.handleRemoteAsset)
 	mux.HandleFunc("GET /api/provider-avatar", h.handleProviderAvatarImage)
 	mux.HandleFunc("GET /api/avatars/{hash}", h.handleAvatarImage)
@@ -2031,6 +2032,28 @@ func remoteImagesDetectScript(emailID string) []byte {
 	return []byte(fmt.Sprintf(`<script>(function(){var id=%q;if(document.querySelector('[data-remote-src],[data-gofer-remote]')){parent.postMessage({type:'remoteContentBlocked',emailId:id},'*')}})();</script>`, emailID))
 }
 
+// remoteContentShownScript tells the page that the message shows its remote
+// content without asking, so its menu offers to block the sender.
+func remoteContentShownScript(emailID string) []byte {
+	return []byte(fmt.Sprintf(`<script>parent.postMessage({type:'remoteContentShown',emailId:%q},'*')</script>`, emailID))
+}
+
+// bodyRemoteContent shows or hides the remote content of a message's body,
+// and returns the script that tells the page about it, nil when there is
+// nothing to tell. shown is whether the content shows now, and always whether
+// it does so without asking.
+func (h *Handler) bodyRemoteContent(ctx context.Context, body []byte, owner string, messageID int64, shown, always bool) ([]byte, []byte) {
+	id := strconv.FormatInt(messageID, 10)
+	if !shown {
+		return message.HideSavedRemoteContent(body), remoteImagesDetectScript(id)
+	}
+	var script []byte
+	if always && message.HasRemoteContent(body) {
+		script = remoteContentShownScript(id)
+	}
+	return message.RestoreRemoteContent(body, h.remoteContentLinks(ctx, owner, messageID)), script
+}
+
 // emailExternalLinksScript opens links, and image map areas, in a new tab: a
 // link opened in the message's frame would show the page it leads to there,
 // inside Gofer. A link to one of the
@@ -2128,30 +2151,17 @@ func (h *Handler) handleEmailBody(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !loadRemote && msgID > 0 {
-		if h.db.IsRemoteContentAllowedForMessageForUser(ctx, msgID, userID) {
-			loadRemote = true
-		} else {
-			senderEmail, _ := h.db.GetMessageSenderEmailForUser(ctx, msgID, userID)
-			if senderEmail != "" && h.db.IsRemoteContentAllowedForSenderForUser(ctx, senderEmail, userID) {
-				loadRemote = true
-			}
-		}
-	}
+	alwaysRemote := h.db.ShowsRemoteContentForUser(ctx, msgID, userID)
 
 	h.messageOpened(ctx, userID, msgID)
 
-	if loadRemote {
-		body = message.RestoreRemoteContent(body, h.remoteContentLinks(r.Context(), userID, msgID))
-	}
+	body, remoteScript := h.bodyRemoteContent(ctx, body, userID, msgID, loadRemote || alwaysRemote, alwaysRemote)
 	body = message.MarkThreadQuote(body, threadQuoteSources(ctx, h.db, emailID, userID))
 	body = h.signMessageFileLinks(r.Context(), body, userID, msgID)
 
 	nonce := setEmailBodyDocumentHeaders(w)
 	doc := buildBodyDocument(r.Context(), body, emailResizeScript(emailID), theme, bg, fg, link, original, emailBodyTextSize(r), nonce)
-	if !loadRemote {
-		doc = append(doc, scriptWithNonce(remoteImagesDetectScript(emailID), nonce)...)
-	}
+	doc = append(doc, scriptWithNonce(remoteScript, nonce)...)
 	if emailBodyPrinting(r) {
 		doc = h.printBodyDocument(ctx, w, userID, emailID, doc, nonce)
 	}
@@ -4301,6 +4311,9 @@ func (h *Handler) renderPasswordSecurityTab(w http.ResponseWriter, r *http.Reque
 			http.Error(w, i18n.T(r.Context(), "server.error.user_settings_unavailable"), http.StatusServiceUnavailable)
 			return
 		}
+		if !managementSurface {
+			data.RemoteImages = views.RemoteImagesSetting(uiSettings)
+		}
 		var page bytes.Buffer
 		if managementSurface {
 			err = views.AdminAccountShell(uiSettings, views.PasswordSecurityVerification(data)).Render(ctx, &page)
@@ -4541,6 +4554,9 @@ func (h *Handler) renderPasswordSecurityTab(w http.ResponseWriter, r *http.Reque
 		log.Printf("load security display preferences: %v", err)
 		http.Error(w, i18n.T(r.Context(), "server.error.user_settings_unavailable"), http.StatusServiceUnavailable)
 		return
+	}
+	if !managementSurface {
+		data.RemoteImages = views.RemoteImagesSetting(uiSettings)
 	}
 	var page bytes.Buffer
 	if managementSurface {
@@ -5594,6 +5610,9 @@ func newRemoteResourceDownloader(allowPrivate netguard.PrivatePolicy, pick ...fu
 			return nil, fmt.Errorf("remote resource has unsupported scheme %q", req.URL.Scheme)
 		}
 		req.URL.RawQuery = encodeQueryLikeBrowser(req.URL.RawQuery)
+		// Some image servers refuse requests that only carry the Go library's
+		// own name.
+		req.Header.Set("User-Agent", "Gofer")
 		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err

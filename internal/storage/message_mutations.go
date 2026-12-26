@@ -1102,8 +1102,18 @@ func (db *DB) GetMessageMutationInternal(ctx context.Context, id string) (Messag
 
 // GetMessageMutationInfoForReplay resolves the current remote identity and
 // keeps a scoped JMAP color edit tied to its queued Email ID even if the
-// folder now displays another copy.
+// folder now displays another copy. A change queued for one folder is for the
+// copy there (ForFolderCopy).
 func (db *DB) GetMessageMutationInfoForReplay(ctx context.Context, mutation MessageMutation) (*MessageMutationInfo, error) {
+	info, err := db.messageMutationInfoForReplay(ctx, mutation)
+	if info != nil && mutation.FolderID != "" && mutation.TargetFlagCopy == "" {
+		own := info.ForFolderCopy()
+		info = &own
+	}
+	return info, err
+}
+
+func (db *DB) messageMutationInfoForReplay(ctx context.Context, mutation MessageMutation) (*MessageMutationInfo, error) {
 	switch {
 	case mutation.Kind == MessageMutationMove || mutation.Kind == MessageMutationDelete:
 		return db.GetMessageMutationInfoIncludingDeletedInFolder(ctx, mutation.MessageID, mutation.FolderID)

@@ -731,6 +731,18 @@ func TestOutlookSharedBackgroundAccess(t *testing.T) {
 	if err := o.applyQueuedOutlookLabelMutation(ctx, "token", queued); err != errSharedGraphAccess {
 		t.Errorf("shared label replay with personal grant: %v", err)
 	}
+	// Without its Graph ID, the queued change waits for the sync instead of
+	// looking the message up in the account's own mailbox.
+	tokens.enabled = true
+	if _, err := db.Write().Exec("UPDATE message_folder_state SET remote_message_id='' WHERE message_id=?", queued.MessageID); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.applyQueuedOutlookLabelMutation(ctx, "token", queued); err != ErrOutlookCopyUnclear {
+		t.Errorf("shared label replay without a Graph ID: %v", err)
+	}
+	if _, err := db.Write().Exec("UPDATE message_folder_state SET remote_message_id=? WHERE message_id=?", help+":m", queued.MessageID); err != nil {
+		t.Fatal(err)
+	}
 	for _, enabled := range []bool{false, true} {
 		tokens.enabled = enabled
 		hits = map[string]int{}

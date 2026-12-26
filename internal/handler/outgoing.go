@@ -555,6 +555,7 @@ func (h *Handler) deliverOutgoingSend(parent context.Context, send storage.Outgo
 			log.Printf("outgoing-send: find JMAP Sent folder for %s: %v", send.ID, err)
 		} else {
 			h.saveSentMessageSnapshotIn(parent, send.AccountID, folderID, msg, send.MIMEData)
+			h.cacheJMAPSentMessageID(parent, send.AccountID, folderID, msg, providerMessageID)
 		}
 	} else {
 		h.saveSentMessageSnapshot(parent, send.AccountID, msg, send.MIMEData)
@@ -566,9 +567,6 @@ func (h *Handler) deliverOutgoingSend(parent context.Context, send storage.Outgo
 	// Sent copy by the Message-ID yet. Sync matches the copy instead.
 	if send.Transport == storage.OutgoingTransportOutlook && !outlookSMTP {
 		h.cacheOutlookSentMessageID(parent, send.AccountID, msg, providerToken)
-	}
-	if send.Transport == storage.OutgoingTransportJMAP {
-		h.cacheJMAPSentMessageID(parent, send.AccountID, msg, providerMessageID)
 	}
 	needsSentCopy := send.Transport == storage.OutgoingTransportSMTP
 	if err := h.db.CompleteOutgoingSend(parent, send.ID, msg.MessageID, needsSentCopy); err != nil {
@@ -770,7 +768,7 @@ func (h *Handler) fileProviderSentCopy(ctx context.Context, send storage.Outgoin
 		return
 	}
 	if localID, err := h.db.GetMessageLocalIDByInternetIDInternal(ctx, send.AccountID, snapshot.MessageID); err == nil && localID > 0 {
-		if err := h.db.SetMessageProviderMessageID(ctx, localID, providerID); err != nil {
+		if err := h.db.SetFolderCopyProviderID(ctx, localID, folderID, providerID); err != nil {
 			log.Printf("outgoing-send: link Sent copy account=%s message=%d: %v", send.AccountID, localID, err)
 		}
 	}

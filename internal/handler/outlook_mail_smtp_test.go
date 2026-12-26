@@ -73,8 +73,9 @@ func newOutlookSMTPFixture(t *testing.T, scopes string, smtp func() (models.Send
 		case r.Method == http.MethodPost && r.URL.Path == "/users/sales@example.com/sendMail":
 			f.sharedSends++
 			w.WriteHeader(f.sharedStatus)
-		case r.Method == http.MethodGet && r.URL.Path == "/users/sales@example.com/mailFolders/sentitems/messages":
-			_, _ = w.Write([]byte(`{"value":[{"id":"sent"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/users/sales@example.com/messages":
+			// The mailbox sent it to itself too, so its Inbox has a copy.
+			_, _ = w.Write([]byte(`{"value":[{"id":"received","parentFolderId":"i"},{"id":"sent","parentFolderId":"s"}]}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/me/sendMail":
 			f.graphSends++
 			w.WriteHeader(http.StatusAccepted)

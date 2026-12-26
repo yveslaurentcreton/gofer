@@ -128,20 +128,30 @@ func (h *Handler) sendOutlookGraphRaw(ctx context.Context, cfg *models.AccountCo
 	return token, nil
 }
 
+// cacheOutlookSentMessageID ties the Sent copy of a message just sent to the
+// one Outlook filed. When Outlook only shows the received copy of mail sent
+// to oneself yet, the next sync of Sent does it instead.
 func (h *Handler) cacheOutlookSentMessageID(ctx context.Context, accountID string, msg *message.OutgoingMessage, token string) {
-	folder, _, err := h.db.SentFolderFor(ctx, accountID, msg.FromEmail)
-	if err != nil || folder == "" {
+	sentFolderID, _, err := h.db.SentFolderFor(ctx, accountID, msg.FromEmail)
+	if err != nil || sentFolderID == "" {
 		return
 	}
-	localID, err := h.db.SentMessageID(ctx, accountID, msg.MessageID, folder)
+	localID, err := h.db.SentMessageID(ctx, accountID, msg.MessageID, sentFolderID)
 	if err != nil {
 		return
 	}
-	box, err := h.db.FolderSharedMailbox(ctx, folder)
+	box, err := h.db.FolderSharedMailbox(ctx, sentFolderID)
 	if err != nil {
 		return
 	}
-	info := storage.MessageMutationInfo{AccountID: accountID, AccountProvider: providers.ProviderOutlook, InternetMessageID: msg.MessageID, GraphMailbox: box, FolderRole: "sent", FolderID: folder}
+	info := storage.MessageMutationInfo{
+		AccountID:         accountID,
+		AccountProvider:   providers.ProviderOutlook,
+		GraphMailbox:      box,
+		FolderID:          sentFolderID,
+		InternetMessageID: msg.MessageID,
+	}
+	// It saves the id when the copy found is the one in Sent.
 	if _, err := h.resolveOutlookMessageID(ctx, token, localID, info); err != nil {
 		log.Printf("outlook sent reconcile account=%s message=%d: %v", accountID, localID, err)
 	}
